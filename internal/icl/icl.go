@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -604,7 +605,7 @@ func findClaudePanes() ([]tmux.Pane, error) {
 		// Fallback: just check the pane's foreground command.
 		var matched []tmux.Pane
 		for _, p := range all {
-			if strings.Contains(strings.ToLower(p.Command), "claude") {
+			if isClaudeName(p.Command) {
 				matched = append(matched, p)
 			}
 		}
@@ -619,7 +620,7 @@ func findClaudePanes() ([]tmux.Pane, error) {
 
 	var matched []tmux.Pane
 	for _, p := range all {
-		if strings.Contains(strings.ToLower(p.Command), "claude") {
+		if isClaudeName(p.Command) {
 			matched = append(matched, p)
 			continue
 		}
@@ -659,13 +660,39 @@ func hasClaude(rootPID int, procs map[int]proc, children map[int][]int) bool {
 		pid := queue[0]
 		queue = queue[1:]
 		if p, ok := procs[pid]; ok {
-			if strings.Contains(strings.ToLower(p.args), "claude") {
+			if isClaude(p.args) {
 				return true
 			}
 			queue = append(queue, children[pid]...)
 		}
 	}
 	return false
+}
+
+// isClaude reports whether a process's command line runs Claude Code: the
+// program itself is named claude, or a JS runtime runs a script named claude
+// (an npm install, launched through its `#!/usr/bin/env node` shebang).
+// Only the program counts, never its arguments, so a pane that merely
+// mentions claude (tail -f ~/.claude/..., tee /tmp/claude-.../x.log) is not
+// a Claude pane.
+func isClaude(args string) bool {
+	fields := strings.Fields(args)
+	if len(fields) == 0 {
+		return false
+	}
+	if isClaudeName(fields[0]) {
+		return true
+	}
+	switch filepath.Base(fields[0]) {
+	case "node", "bun":
+		return len(fields) > 1 && isClaudeName(fields[1])
+	}
+	return false
+}
+
+// isClaudeName reports whether a program path or name is claude.
+func isClaudeName(name string) bool {
+	return strings.EqualFold(filepath.Base(name), "claude")
 }
 
 // --- Text formatting ---

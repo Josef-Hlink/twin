@@ -170,3 +170,53 @@ func TestBusyHold(t *testing.T) {
 		}
 	}
 }
+
+func TestIsClaude(t *testing.T) {
+	tests := []struct {
+		args string
+		want bool
+	}{
+		{"claude", true},
+		{"claude --model opus -n demo", true},
+		{"/home/u/.local/bin/claude -r", true},
+		{"node /usr/local/bin/claude --continue", true},
+		{"bun /opt/claude", true},
+		{"tee /tmp/claude-1000/scratch/server.log", false},
+		{"tail -f /home/u/.claude/projects/x/session.jsonl", false},
+		{"nvim /home/u/.claude/CLAUDE.md", false},
+		{"node server.js --log /tmp/claude/x.log", false},
+		{"claude-monitor", false},
+		{"zsh -c source /home/u/.claude/shell-snapshots/s.sh", false},
+		{"", false},
+	}
+	for _, tt := range tests {
+		if got := isClaude(tt.args); got != tt.want {
+			t.Errorf("isClaude(%q) = %v, want %v", tt.args, got, tt.want)
+		}
+	}
+}
+
+// TestHasClaude walks fake process trees: a pane counts only when a
+// process under it runs claude, not when one mentions it in its args.
+func TestHasClaude(t *testing.T) {
+	procs := map[int]proc{
+		// pane 10: a shell running claude
+		11: {ppid: 10, args: "claude --model opus"},
+		// pane 20: a dev server logged through tee into a claude temp dir
+		21: {ppid: 20, args: "pnpm dev"},
+		22: {ppid: 21, args: "node server.js"},
+		23: {ppid: 20, args: "tee /tmp/claude-1000/scratch/server.log"},
+		// pane 30: tailing a transcript
+		31: {ppid: 30, args: "tail -f /home/u/.claude/projects/x/session.jsonl"},
+	}
+	children := make(map[int][]int)
+	for pid, p := range procs {
+		children[p.ppid] = append(children[p.ppid], pid)
+	}
+
+	for pane, want := range map[int]bool{10: true, 20: false, 30: false} {
+		if got := hasClaude(pane, procs, children); got != want {
+			t.Errorf("hasClaude(pane %d) = %v, want %v", pane, got, want)
+		}
+	}
+}
