@@ -12,7 +12,8 @@
         let
           go = pkgs.go_1_25;   # matches `go 1.25.4` in go.mod (unstable default `go` is 1.26)
 
-          # gofmt + go vet gate, run against staged Go files before each commit.
+          # gofmt + go vet + go test gate, run before each commit (gofmt only
+          # looks at staged Go files).
           # Uses absolute store paths so it works even when invoked outside the shell.
           preCommit = pkgs.writeShellScript "twin-pre-commit" ''
             set -euo pipefail
@@ -27,6 +28,7 @@
               fi
             fi
             ${go}/bin/go vet ./...
+            ${go}/bin/go test ./...
           '';
         in {
           default = pkgs.mkShell {

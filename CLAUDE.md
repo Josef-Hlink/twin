@@ -55,9 +55,12 @@ twin/
       ringers.go        # the [ringers] block: templates, placeholders, skip-in-ringers
     tmux/
       tmux.go           # thin wrapper around tmux CLI commands
+    twintest/
+      twintest.go       # test helpers: tmux isolation, throwaway config
   .github/
     workflows/
       lint-pr.yml       # conventional commit PR title enforcement
+      test.yml          # go vet + go test on PRs and main
   go.mod
   go.sum
   CLAUDE.md
@@ -249,6 +252,24 @@ go build ./cmd/twin    # produces ./twin binary
 ```
 
 `.gitignore` uses `/twin` (leading slash) to ignore the binary without matching `cmd/twin/`.
+
+### Testing
+
+```sh
+go test ./...
+```
+
+The pre-commit hook (from the devShell) runs it after gofmt and go vet, and CI
+runs it on every PR. Tests never talk to a real tmux server:
+
+- `tspmo.CreateSession` builds sessions through the `builder` interface; tests
+  swap in a recorder and compare the tmux calls it made
+- packages whose code can still reach tmux (ring, unring, ringers) use
+  `twintest.Main` as their `TestMain`: it unsets `$TMUX` and points
+  `$TMUX_TMPDIR` at an empty temp dir, so a stray tmux call finds no server
+- config comes from a temp dir through `TWIN_CONFIG_DIR` (`twintest.Config`);
+  `[ringers]` commands are plain `sh` lines like `mkdir {dir}`
+- fzf pickers and popups aren't covered: tests pass every name and branch
 
 ### Code guidelines
 
