@@ -179,19 +179,25 @@ func closeSession(session, recipeName, summary string) error {
 		return nil
 	}
 
-	land := ""
-	if tmux.HasSession(recipeName) {
-		land = recipeName
-	} else if sessions, err := tmux.ListSessions(); err == nil {
-		for _, s := range sessions {
-			if s != session {
-				land = s
-				break
-			}
-		}
-	}
+	sessions, _ := tmux.ListSessions()
+	land := landing(session, recipeName, sessions)
 	if land == "" {
 		return tmux.KillSession(session) // the last session: tmux detaches
 	}
 	return tmux.SwitchAndKill(land, session, summary)
+}
+
+// landing picks the session to move to before killing the ringer's session
+// you're in: the recipe's own session if it runs, else the oldest other one,
+// else "" (it's the last session).
+func landing(session, recipeName string, sessions []string) string {
+	if slices.Contains(sessions, recipeName) {
+		return recipeName
+	}
+	for _, s := range sessions {
+		if s != session {
+			return s
+		}
+	}
+	return ""
 }

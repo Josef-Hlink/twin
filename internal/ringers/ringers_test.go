@@ -4,10 +4,15 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/Josef-Hlink/twin/internal/config"
+	"github.com/Josef-Hlink/twin/internal/twintest"
 )
+
+// The ringers code calls tmux; keep it off the real server.
+func TestMain(m *testing.M) { twintest.Main(m) }
 
 func TestSessionNames(t *testing.T) {
 	if got := SessionName("twin", "red"); got != "twin@red" {
@@ -80,5 +85,71 @@ func TestList(t *testing.T) {
 	cfg.Ringers.Names = nil
 	if got, want := List(cfg, "twin", recipe), []string{"blue", "red"}; !slices.Equal(got, want) {
 		t.Fatalf("List() without names = %v, want %v", got, want)
+	}
+}
+
+func TestDormant(t *testing.T) {
+	root := t.TempDir()
+	for _, d := range []string{"red/twin", "blue/dots"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	recipeDir := twintest.Config(t, `
+[ringers]
+dir = "`+root+`/{name}/{recipe}"
+create = "x"
+`, map[string]string{
+		"twin": `start-directory = "/src/twin"`,
+		"dots": `start-directory = "/src/dots"`,
+		"klym": `start-directory = "/src/klym"
+[[windows]]
+command = "a"
+commands = ["b"]`, // invalid: skipped, not an error
+	})
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RecipeDir != recipeDir {
+		t.Fatalf("RecipeDir = %q, want %q", cfg.RecipeDir, recipeDir)
+	}
+
+	// No sessions run on the test's tmux server, so every ringer is dormant.
+	got := Dormant(cfg, []string{"twin", "dots", "klym", "missing"})
+	if want := []string{"twin@red", "dots@blue"}; !slices.Equal(got, want) {
+		t.Fatalf("Dormant() = %v, want %v", got, want)
+	}
+
+	// Without a usable [ringers] there are none.
+	cfg.Ringers.Create = ""
+	if got := Dormant(cfg, []string{"twin"}); got != nil {
+		t.Fatalf("Dormant() without [ringers] = %v", got)
+	}
+
+	// Reopen only rebuilds a ringer that exists; it never creates one.
+	err = Reopen("twin@blue", true)
+	if err == nil || !strings.Contains(err.Error(), `no ringer "blue"`) {
+		t.Fatalf("Reopen(twin@blue) = %v", err)
+	}
+}
+
+func TestRun(t *testing.T) {
+	dir := t.TempDir()
+	if err := Run("pwd > where", dir); err != nil {
+		t.Fatal(err)
+	}
+	out, err := os.ReadFile(filepath.Join(dir, "where"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// On macOS the temp dir sits behind a symlink, so compare resolved paths.
+	got, _ := filepath.EvalSymlinks(strings.TrimSpace(string(out)))
+	want, _ := filepath.EvalSymlinks(dir)
+	if got != want {
+		t.Fatalf("ran in %q, want %q", got, want)
+	}
+	if err := Run("exit 3", dir); err == nil {
+		t.Fatal("Run() hid a failing command")
 	}
 }
