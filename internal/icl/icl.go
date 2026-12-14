@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,8 +19,14 @@ import (
 	"github.com/Josef-Hlink/twin/internal/tmux"
 )
 
-// refreshEvery is how often the viewer recaptures every pane.
+// refreshEvery is how often the viewer recaptures every pane, which the
+// preview shows straight away.
 const refreshEvery = time.Second
+
+// sidebarEvery is how often the sidebar takes in what the captures found:
+// states, idle times and the sort order. Any faster and the times tick and
+// the rows jump around too much to read.
+const sidebarEvery = 10 * time.Second
 
 // busyHold keeps a pane marked busy for a while after its last busy capture,
 // so a spinner line that's briefly gone between two captures doesn't drop
@@ -33,6 +40,25 @@ type claudePane struct {
 	content string    // captured pane output
 	state   byte      // '*' busy, '&' menu, '-' idle
 	busyAt  time.Time // when a capture last showed it busy
+	doneAt  time.Time // when it last finished a turn, zero when unknown
+}
+
+// stateLabel is what the sidebar shows after the pane's label: "*" or "&",
+// or for an idle agent when it finished ("-" when that's unknown).
+func (c *claudePane) stateLabel(now time.Time) string {
+	if c.state == '-' && !c.doneAt.IsZero() {
+		return doneLabel(c.doneAt, now)
+	}
+	return string(c.state)
+}
+
+// refresh recaptures every pane and picks up when each idle one finished.
+func refresh(panes []claudePane, now time.Time) {
+	done := finishedAt()
+	for i := range panes {
+		panes[i].capture(now)
+		panes[i].doneAt = done[panes[i].pane.ID]
+	}
 }
 
 // capture (re)reads the pane's screen and the state it shows.
@@ -64,6 +90,8 @@ selected one, every pane recaptured each second.
   k / up        previous session
   J             next recipe
   K             previous recipe
+  s             toggle sorting by activity: busy agents on top, then the
+                idle ones, most recently done first
   Enter         switch to the selected pane
   q / Esc       close
 `
@@ -113,8 +141,8 @@ func RunView() error {
 	for i, p := range panes {
 		label := fmt.Sprintf("%s:%d", p.SessionName, p.WindowIndex)
 		cPanes[i] = claudePane{pane: p, label: label}
-		cPanes[i].capture(time.Now())
 	}
+	refresh(cPanes, time.Now())
 
 	// Get popup terminal size via stty.
 	width, height := termSize()
@@ -134,6 +162,7 @@ func RunView() error {
 		return err
 	}
 	v := newView(cPanes, cfg.Ringers.Color)
+	v.snapshot(cPanes, time.Now())
 
 	// Reading stdin blocks, so it gets its own goroutine that hands each
 	// read over a channel; the loop below then waits on keys and the
@@ -162,8 +191,9 @@ func RunView() error {
 		var buf []byte
 		select {
 		case now := <-ticker.C:
-			for i := range cPanes {
-				cPanes[i].capture(now)
+			refresh(cPanes, now)
+			if now.Sub(v.shotAt) >= sidebarEvery {
+				v.snapshot(cPanes, now)
 			}
 			continue
 		case b, ok := <-keys:
@@ -203,6 +233,9 @@ func RunView() error {
 				v.moveGroup(1)
 			case 'K':
 				v.moveGroup(-1)
+			case 's':
+				v.sorted = !v.sorted
+				v.snapshot(cPanes, time.Now())
 			}
 		}
 	}
@@ -222,16 +255,99 @@ type row struct {
 // view is what the viewer navigates: every row at once, one of them selected.
 type view struct {
 	rows     []row
-	selected int // index into rows, never a header
-	top      int // first row shown once the list outgrows the popup
+	recipes  []row     // the rows in recipe order, which s sorts from
+	sorted   bool      // rows sorted by activity
+	states   []string  // each pane's state label, as of shotAt
+	shotAt   time.Time // when the sidebar last took in the panes
+	selected int       // index into rows, never a header
+	top      int       // first row shown once the list outgrows the popup
 }
 
 func newView(panes []claudePane, colorOf func(name string) config.Color) *view {
 	v := &view{rows: buildRows(panes, colorOf)}
+	v.recipes = v.rows
 	if v.rows[0].pane < 0 {
 		v.move(1)
 	}
 	return v
+}
+
+// snapshot brings the sidebar up to date with the panes: their state
+// labels, and the order when sorted.
+func (v *view) snapshot(panes []claudePane, now time.Time) {
+	v.shotAt = now
+	v.states = make([]string, len(panes))
+	for i := range panes {
+		v.states[i] = panes[i].stateLabel(now)
+	}
+	v.resort(panes)
+}
+
+// resort lays the rows out again, by activity when sorted and in recipe
+// order when not, keeping the selected pane selected.
+func (v *view) resort(panes []claudePane) {
+	current := v.current()
+	v.rows = v.recipes
+	if v.sorted {
+		v.rows = sortByActivity(v.recipes, panes)
+	}
+	for i, r := range v.rows {
+		if r.pane == current {
+			v.selected = i
+		}
+	}
+}
+
+// sortByActivity reorders the recipes' trees, each kept whole: trees with a
+// busy agent (or one waiting on a menu) first, in recipe order, then the
+// rest by their most recently done agent, latest first. Groups are
+// renumbered to the new order, so J/K follow what's on screen.
+func sortByActivity(rows []row, panes []claudePane) []row {
+	type tree struct {
+		rows   []row
+		active bool
+		doneAt time.Time
+	}
+	var trees []*tree
+	for _, r := range rows {
+		if len(trees) == 0 || r.group != trees[len(trees)-1].rows[0].group {
+			trees = append(trees, &tree{})
+		}
+		t := trees[len(trees)-1]
+		t.rows = append(t.rows, r)
+		if r.pane < 0 {
+			continue
+		}
+		p := panes[r.pane]
+		if p.state != '-' {
+			t.active = true
+		}
+		if p.doneAt.After(t.doneAt) {
+			t.doneAt = p.doneAt
+		}
+	}
+
+	slices.SortStableFunc(trees, func(a, b *tree) int {
+		if a.active != b.active {
+			if a.active {
+				return -1
+			}
+			return 1
+		}
+		if a.active {
+			return 0
+		}
+		return b.doneAt.Compare(a.doneAt)
+	})
+
+	sorted := make([]row, 0, len(rows))
+	for g, t := range trees {
+		for _, r := range t.rows {
+			r.group = g
+			sorted = append(sorted, r)
+		}
+	}
+	return sorted
 }
 
 // node is one entry of the sidebar tree before it's flattened into rows.
@@ -506,18 +622,23 @@ func render(w io.Writer, panes []claudePane, v *view, width, height int) {
 	bodyHeight := max(height-1, 1) // all but the status line
 	v.scroll(bodyHeight)
 
-	// The sidebar fits its longest label, up to half the popup.
+	// The state column fits its longest entry and is never cut; the
+	// sidebar fits its longest label, up to half the popup.
+	stateW := 1
+	for _, s := range v.states {
+		stateW = max(stateW, utf8.RuneCountInString(s))
+	}
 	labelW := 0
 	for _, r := range v.rows {
 		labelW = max(labelW, utf8.RuneCountInString(r.label))
 	}
-	labelW = min(labelW, max(width/2-4, 1))
-	previewW := max(width-labelW-5, 1) // " label s " + the "┃" separator
+	labelW = min(labelW, max(width/2-stateW-3, 1))
+	previewW := max(width-labelW-stateW-4, 1) // " label state " + the "┃" separator
 
 	preview := lastLines(panes[v.current()].content, bodyHeight)
 
 	for i := range bodyHeight {
-		b.WriteString(sidebarCell(panes, v, v.top+i, labelW))
+		b.WriteString(sidebarCell(v.states, v, v.top+i, labelW, stateW))
 		b.WriteString(ansiOrange + "┃" + ansiReset)
 		if i < len(preview) {
 			b.WriteString(truncVisible(preview[i], previewW))
@@ -528,19 +649,24 @@ func render(w io.Writer, panes []claudePane, v *view, width, height int) {
 
 	// --- Status line (last line) ---
 	b.WriteString(ansiDim)
-	status := " j/k: session  J/K: recipe  Enter: switch  q: close"
+	sortKey := "s: sort"
+	if v.sorted {
+		sortKey = "s: unsort"
+	}
+	status := " j/k: session  J/K: recipe  " + sortKey + "  Enter: switch  q: close"
 	b.WriteString(truncVisible(status, width))
 	b.WriteString(ansiReset + ansiEOL + ansiEOS)
 
 	w.Write([]byte(b.String()))
 }
 
-// sidebarCell renders row i as " label state ", labelW+4 columns wide: in
-// orange, or a ringer's own color; the selected row reversed, a header
-// dimmed, blank past the last row.
-func sidebarCell(panes []claudePane, v *view, i, labelW int) string {
+// sidebarCell renders row i as " label state ", labelW+stateW+3 columns
+// wide: in orange, or a ringer's own color; the selected row reversed, a
+// header dimmed, blank past the last row. states holds each pane's state
+// label.
+func sidebarCell(states []string, v *view, i, labelW, stateW int) string {
 	if i >= len(v.rows) {
-		return strings.Repeat(" ", labelW+4)
+		return strings.Repeat(" ", labelW+stateW+3)
 	}
 	r := v.rows[i]
 	label := truncVisible(r.label, labelW)
@@ -550,9 +676,11 @@ func sidebarCell(panes []claudePane, v *view, i, labelW int) string {
 		color = "\033[" + r.color + "m"
 	}
 	if r.pane < 0 {
-		return color + ansiDim + " " + label + "   " + ansiReset
+		return color + ansiDim + " " + label + strings.Repeat(" ", stateW+2) + ansiReset
 	}
-	cell := fmt.Sprintf(" %s %c ", label, panes[r.pane].state)
+	state := states[r.pane]
+	state += strings.Repeat(" ", stateW-utf8.RuneCountInString(state))
+	cell := " " + label + " " + state + " "
 	if i == v.selected {
 		return color + ansiReverse + cell + ansiReset
 	}

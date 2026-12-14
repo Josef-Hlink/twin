@@ -2,6 +2,8 @@ package icl
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -218,5 +220,115 @@ func TestHasClaude(t *testing.T) {
 		if got := hasClaude(pane, procs, children); got != want {
 			t.Errorf("hasClaude(pane %d) = %v, want %v", pane, got, want)
 		}
+	}
+}
+
+func TestFinishedAt(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", dir)
+	write := func(path, data string) {
+		path = filepath.Join(dir, path)
+		os.MkdirAll(filepath.Dir(path), 0o755)
+		os.WriteFile(path, []byte(data), 0o644)
+	}
+	write("sessions/1.json", `{"tmux":"klym:@1.%1","status":"idle","statusUpdatedAt":1000,"updatedAt":1000}`)
+	write("sessions/2.json", `{"tmux":"dots:@2.%2","status":"busy","statusUpdatedAt":2000,"updatedAt":2000}`)
+	// pane 3 held an older Claude that left its file behind
+	write("sessions/3.json", `{"tmux":"twin:@3.%3","status":"idle","statusUpdatedAt":3000,"updatedAt":3000}`)
+	write("sessions/4.json", `{"tmux":"twin:@3.%3","status":"idle","statusUpdatedAt":4000,"updatedAt":4000}`)
+	write("sessions/5.json", `{"status":"idle","statusUpdatedAt":5000,"updatedAt":5000}`) // not in tmux
+	write("sessions/6.json", `not json`)
+	// pane 7 is done with shells still running, and its status moved on
+	// after the turn ended (a local command): the transcript has the end
+	write("sessions/7.json", `{"tmux":"zicht:@7.%7","sessionId":"s7","status":"shell","statusUpdatedAt":9000,"updatedAt":9000}`)
+	write("projects/-home-u-zicht/s7.jsonl", strings.Join([]string{
+		`{"type":"system","subtype":"turn_duration","timestamp":"1970-01-01T00:00:06Z"}`,
+		`{"type":"assistant","timestamp":"1970-01-01T00:00:06.5Z"}`,
+		`{"type":"system","subtype":"turn_duration","timestamp":"1970-01-01T00:00:07Z"}`,
+		`{"type":"system","subtype":"local_command","timestamp":"1970-01-01T00:00:09Z"}`,
+	}, "\n")+"\n")
+
+	want := map[string]time.Time{
+		"%1": time.UnixMilli(1000),
+		"%3": time.UnixMilli(4000),
+		"%7": time.UnixMilli(7000).UTC(),
+	}
+	got := finishedAt()
+	for id, at := range want {
+		if !got[id].Equal(at) {
+			t.Errorf("pane %s: got %v, want %v", id, got[id], at)
+		}
+	}
+	if len(got) != len(want) {
+		t.Errorf("got %v, want only %v", got, want)
+	}
+}
+
+func TestStateLabel(t *testing.T) {
+	now := time.Date(2026, 12, 14, 20, 0, 0, 0, time.Local)
+	cases := []struct {
+		state  byte
+		doneAt time.Time
+		want   string
+	}{
+		{'-', now.Add(-53 * time.Second), "53s"},
+		{'-', now.Add(-21 * time.Minute), "21m"},
+		{'-', now.Add(-98 * time.Minute), "1h"}, // whole hours only
+		{'-', now.Add(-25 * time.Hour), "1d"},
+		{'-', now.Add(time.Second), "0s"}, // a clock a hair ahead
+		{'-', time.Time{}, "-"},           // finish time unknown
+		{'*', now, "*"},
+		{'&', now, "&"},
+	}
+	for _, c := range cases {
+		p := claudePane{state: c.state, doneAt: c.doneAt}
+		if got := p.stateLabel(now); got != c.want {
+			t.Errorf("state %c: got %q, want %q", c.state, got, c.want)
+		}
+	}
+}
+
+func TestSortByActivity(t *testing.T) {
+	panes := fakePanes("dots:1", "klym:1", "klym@red:1", "twin:1", "twin@blue:1", "zicht:1")
+	t0 := time.Now()
+	set := func(label string, state byte, ago time.Duration) {
+		for i := range panes {
+			if panes[i].label == label {
+				panes[i].state, panes[i].doneAt = state, t0.Add(-ago)
+			}
+		}
+	}
+	set("dots:1", '-', 3*time.Hour)
+	set("klym:1", '-', 2*time.Hour)
+	set("klym@red:1", '-', time.Minute) // klym ranks by its ringer
+	set("twin:1", '-', time.Hour)
+	set("twin@blue:1", '*', 0) // busy: twin goes on top, whole
+	set("zicht:1", '&', 0)     // a menu counts as active
+
+	v := newView(panes, noColor)
+	v.move(1) // select klym:1
+	v.sorted = true
+	v.resort(panes)
+
+	want := []string{"twin:1", "└ @blue:1", "zicht:1", "klym:1", "└ @red:1", "dots:1"}
+	if got := labels(v.rows); !reflect.DeepEqual(got, want) {
+		t.Fatalf("sorted: got %q, want %q", got, want)
+	}
+	if got := v.rows[v.selected].label; got != "klym:1" {
+		t.Errorf("selection moved to %q, want it to stay on klym:1", got)
+	}
+	v.moveGroup(1)
+	if got := v.rows[v.selected].label; got != "dots:1" {
+		t.Errorf("J went to %q, want the next tree on screen, dots:1", got)
+	}
+	v.move(1)
+	if got := v.rows[v.selected].label; got != "twin:1" {
+		t.Errorf("past the bottom went to %q, want it to wrap to twin:1", got)
+	}
+
+	v.sorted = false
+	v.resort(panes)
+	if got := labels(v.rows); got[0] != "dots:1" || v.rows[v.selected].label != "twin:1" {
+		t.Errorf("unsorted: got %q selecting %q, want recipe order still on twin:1", got, v.rows[v.selected].label)
 	}
 }
