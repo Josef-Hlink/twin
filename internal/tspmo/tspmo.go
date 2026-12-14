@@ -135,6 +135,51 @@ type Options struct {
 	Ringer string
 }
 
+// builder is the part of tmux that CreateSession drives. It's an interface so
+// tests can swap in a recorder for the whole thing at once: a fake that only
+// replaced some calls would quietly send the rest to the real tmux server.
+type builder interface {
+	NewSession(name, startDir, windowName, shell string) (string, error)
+	NewWindow(target, startDir, windowName string) (string, error)
+	SplitPane(targetPaneID, startDir, direction, size string) (string, error)
+	SendKeys(target, keys string) error
+	SetPaneTitle(paneID, title string) error
+	EnablePaneBorderStatus(paneID string) error
+	SelectPane(paneID string) error
+	SelectWindow(target string) error
+	SetDefaultCommand(session, shell string) error
+	TintSession(session, color string) error
+	SetUserOption(session, name, value string) error
+}
+
+// realTmux forwards every builder call to the tmux package.
+type realTmux struct{}
+
+func (realTmux) NewSession(name, dir, window, shell string) (string, error) {
+	return tmux.NewSession(name, dir, window, shell)
+}
+func (realTmux) NewWindow(target, dir, window string) (string, error) {
+	return tmux.NewWindow(target, dir, window)
+}
+func (realTmux) SplitPane(target, dir, direction, size string) (string, error) {
+	return tmux.SplitPane(target, dir, direction, size)
+}
+func (realTmux) SendKeys(target, keys string) error       { return tmux.SendKeys(target, keys) }
+func (realTmux) SetPaneTitle(pane, title string) error    { return tmux.SetPaneTitle(pane, title) }
+func (realTmux) EnablePaneBorderStatus(pane string) error { return tmux.EnablePaneBorderStatus(pane) }
+func (realTmux) SelectPane(pane string) error             { return tmux.SelectPane(pane) }
+func (realTmux) SelectWindow(target string) error         { return tmux.SelectWindow(target) }
+func (realTmux) SetDefaultCommand(session, sh string) error {
+	return tmux.SetDefaultCommand(session, sh)
+}
+func (realTmux) TintSession(session, color string) error { return tmux.TintSession(session, color) }
+func (realTmux) SetUserOption(session, name, value string) error {
+	return tmux.SetUserOption(session, name, value)
+}
+
+// tm is what CreateSession builds sessions with.
+var tm builder = realTmux{}
+
 // MainOptions are the options for a recipe's own session: [ringers] main, if
 // configured, is its shell.
 func MainOptions(cfg config.Config, name string, recipe config.Recipe) Options {
@@ -163,19 +208,19 @@ func CreateSession(name string, recipe config.Recipe, opts Options) error {
 		var basePaneID string
 		var err error
 		if i == 0 {
-			if basePaneID, err = tmux.NewSession(name, basePaneDir, w.Name, opts.Shell); err != nil {
+			if basePaneID, err = tm.NewSession(name, basePaneDir, w.Name, opts.Shell); err != nil {
 				return fmt.Errorf("new-session: %w", err)
 			}
 			// The first pane got the shell from new-session itself; every
 			// window and split after it, ours or the user's, gets it here.
 			if opts.Shell != "" {
-				if err := tmux.SetDefaultCommand(name, opts.Shell); err != nil {
+				if err := tm.SetDefaultCommand(name, opts.Shell); err != nil {
 					return fmt.Errorf("default-command: %w", err)
 				}
 			}
 		} else {
 			target := fmt.Sprintf("%s:%d", name, i+1)
-			if basePaneID, err = tmux.NewWindow(target, basePaneDir, w.Name); err != nil {
+			if basePaneID, err = tm.NewWindow(target, basePaneDir, w.Name); err != nil {
 				return fmt.Errorf("new-window %s: %w", target, err)
 			}
 		}
@@ -186,23 +231,23 @@ func CreateSession(name string, recipe config.Recipe, opts Options) error {
 	}
 
 	if opts.Tint != "" {
-		if err := tmux.TintSession(name, opts.Tint.Tmux()); err != nil {
+		if err := tm.TintSession(name, opts.Tint.Tmux()); err != nil {
 			return fmt.Errorf("tint: %w", err)
 		}
 	}
 	if opts.Ringer != "" {
-		if err := tmux.SetUserOption(name, "@ringer", opts.Ringer); err != nil {
+		if err := tm.SetUserOption(name, "@ringer", opts.Ringer); err != nil {
 			return fmt.Errorf("@ringer: %w", err)
 		}
 		if opts.Tint != "" {
-			if err := tmux.SetUserOption(name, "@ringer-color", opts.Tint.Tmux()); err != nil {
+			if err := tm.SetUserOption(name, "@ringer-color", opts.Tint.Tmux()); err != nil {
 				return fmt.Errorf("@ringer-color: %w", err)
 			}
 		}
 	}
 
 	// Select the first window so the session starts there.
-	tmux.SelectWindow(name + ":1")
+	tm.SelectWindow(name + ":1")
 
 	return nil
 }
@@ -236,7 +281,7 @@ func buildWindow(basePaneID string, w config.Window, windowDir string) error {
 			paneDir = filepath.Join(windowDir, p.StartDirectory)
 		}
 
-		id, err := tmux.SplitPane(paneIDs[targetIdx], paneDir, p.Split, p.Size)
+		id, err := tm.SplitPane(paneIDs[targetIdx], paneDir, p.Split, p.Size)
 		if err != nil {
 			return fmt.Errorf("split pane %d: %w", i+1, err)
 		}
@@ -252,7 +297,7 @@ func buildWindow(basePaneID string, w config.Window, windowDir string) error {
 	// window when any pane declares one, leaving other windows untouched.
 	for _, p := range w.Panes {
 		if p.Title != "" {
-			tmux.EnablePaneBorderStatus(basePaneID)
+			tm.EnablePaneBorderStatus(basePaneID)
 			break
 		}
 	}
@@ -264,7 +309,7 @@ func buildWindow(basePaneID string, w config.Window, windowDir string) error {
 			focus = paneIDs[i]
 		}
 	}
-	tmux.SelectPane(focus)
+	tm.SelectPane(focus)
 
 	return nil
 }
@@ -272,14 +317,14 @@ func buildWindow(basePaneID string, w config.Window, windowDir string) error {
 // setPaneTitle applies a recipe pane title, ignoring empty ones.
 func setPaneTitle(paneID, title string) {
 	if title != "" {
-		tmux.SetPaneTitle(paneID, title)
+		tm.SetPaneTitle(paneID, title)
 	}
 }
 
 // sendCommands dispatches each command to a tmux target (pane-id or window).
 func sendCommands(target string, commands []string) error {
 	for _, cmd := range commands {
-		if err := tmux.SendKeys(target, cmd); err != nil {
+		if err := tm.SendKeys(target, cmd); err != nil {
 			return fmt.Errorf("send-keys to %s: %w", target, err)
 		}
 	}
