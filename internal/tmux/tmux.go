@@ -352,6 +352,7 @@ func AttachSession(name string) error {
 
 // Pane represents a single tmux pane.
 type Pane struct {
+	ID          string // tmux's own pane id, "%3"
 	SessionName string
 	WindowIndex int
 	WindowName  string
@@ -364,7 +365,7 @@ type Pane struct {
 // ListAllPanes returns every pane across all tmux sessions.
 func ListAllPanes() ([]Pane, error) {
 	out, err := exec.Command("tmux", "list-panes", "-a",
-		"-F", "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_index}\t#{pane_pid}\t#{pane_current_command}").Output()
+		"-F", "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_index}\t#{pane_pid}\t#{pane_current_command}\t#{pane_id}").Output()
 	if err != nil {
 		return nil, err
 	}
@@ -376,13 +377,14 @@ func ListAllPanes() ([]Pane, error) {
 	var panes []Pane
 	for line := range strings.SplitSeq(raw, "\n") {
 		fields := strings.Split(line, "\t")
-		if len(fields) < 6 {
+		if len(fields) < 7 {
 			continue
 		}
 		wIdx, _ := strconv.Atoi(fields[1])
 		pIdx, _ := strconv.Atoi(fields[3])
 		pid, _ := strconv.Atoi(fields[4])
 		panes = append(panes, Pane{
+			ID:          fields[6],
 			SessionName: fields[0],
 			WindowIndex: wIdx,
 			WindowName:  fields[2],
